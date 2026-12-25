@@ -1010,8 +1010,8 @@
       : `<div class="scroller"><section class="notice"><p>${esc(label("no_summary"))}</p>
               ${CONFIG.summarize && v.transcript ? `<div id="job-box"></div>` : ""}
               <p class="meta">${esc(label("no_summary_command"))}</p>
-              <div class="command"><code>/yt-summary ${esc(id)}</code>
-                <button type="button" data-copy="/yt-summary ${esc(id)}">${esc(label("copy"))}</button></div></section>
+              <div class="command"><code>/yt ${esc(id)}</code>
+                <button type="button" data-copy="/yt ${esc(id)}">${esc(label("copy"))}</button></div></section>
       ${descriptionHtml}</div>`}
       </div>${tocHtml}</div>`;
     tabScroll = {};
@@ -1260,7 +1260,7 @@
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) regenDialog.querySelector('button[type="submit"]').click();
   });
 
-  // ---------- adding videos: links or a YouTube search, the overview, then yt-fetch downloads in the background ----------
+  // ---------- adding videos: links or a YouTube search, the overview, then fetch.py downloads in the background ----------
   const PLUS = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`;
   const addDialog = document.getElementById("add-dialog");
   let downloads = [], downloadsTimer = null, addText = "", addRun = 0, found = [];
@@ -1332,7 +1332,7 @@
        ${found.length ? `<button type="button" class="action" data-add-picked disabled>${esc(label("add_selected", {n: 0}))}</button>` : ""}`);
   }
 
-  // ---------- links: an overview per link, the same as yt-fetch shows before downloading ----------
+  // ---------- links: an overview per link, the same as fetch.py survey prints ----------
   function showSurveys(links) {
     addFrame(links.map((url, i) => `<section class="add-card" id="add-card-${i}"></section>`).join(""),
       `${backButton()}<span class="grow">${summarizeBox()}</span>`);

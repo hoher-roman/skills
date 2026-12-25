@@ -1,19 +1,18 @@
 """Download YouTube metadata, descriptions and transcripts into a local archive (see SPEC.md).
 
 Usage:
-  python fetch.py config [--set-output-dir PATH]
   python fetch.py survey <url> [--playlist] [--types video,short,stream,podcast]
-                         [--since YYYY-MM-DD] [--refresh] [--out-dir PATH]
+                         [--since YYYY-MM-DD] [--refresh]
       prints the overview and saves the exact list as a plan file (--json: the overview as JSON, for the viewer)
   python fetch.py search "<words>" [--limit N]
-      finds videos on YouTube, prints them as JSON (for the viewer of yt-summary)
+      finds videos on YouTube, prints them as JSON (for the viewer)
   python fetch.py download --plan PLAN [--progress-every N]
       downloads exactly the plan (run the same command again to continue after a stop)
   python fetch.py download <url> [same filters as survey]   (no overview, for scripts)
-  python fetch.py changes [--apply IDS | --apply-all | --discard IDS | --discard-all] [--out-dir PATH]
-  python fetch.py reindex [--out-dir PATH]
-  python fetch.py rebuild-md [--out-dir PATH]
-      regenerates every transcript .md from its stored .json3 (after a format change)
+  python fetch.py changes [--apply IDS | --apply-all | --discard IDS | --discard-all]
+      videos that changed on YouTube since they were archived: take the new version or keep the archived one
+
+Needs yt-dlp (requirements.txt, installed in .venv next to this script); summary.py runs without it.
 
 Exit codes: 0 done, 1 error, 3 stopped by YouTube rate limiting, 4 output_dir not set, 130 interrupted.
 """
@@ -32,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-# Shared by all yt-* skills: "output_dir" at the top level, each skill's settings in its own section.
+# Used by summary.py too: "output_dir" at the top level, the settings of this script in the "fetch" section.
 CONFIG_PATH = Path.home() / ".yt-skills" / "config.json"
 DEFAULT_FETCH_CONFIG = {"caption_fallback_languages": ["en"], "explorer_names": True}
 
@@ -46,6 +45,7 @@ INFO_FIELDS = [
     "like_count", "comment_count", "tags", "categories", "chapters", "language", "availability",
     "live_status", "was_live", "age_limit", "media_type", "webpage_url", "thumbnail",
 ]
+DOWNLOADED_FILES = {"info.json", "description.txt", "thumbnail.jpg", "desktop.ini"}  # and transcript.*
 CONTENT_FIELDS = ["title", "description", "chapters", "tags"]
 REGISTRY_FIELDS = [
     "video_id", "channel_id", "channel", "title", "upload_date", "duration", "type", "transcript",
@@ -160,10 +160,10 @@ def load_config():
     return {**DEFAULT_FETCH_CONFIG, **(stored.get("fetch") or {}), "output_dir": stored.get("output_dir")}
 
 
-def archive_root(args, config):
-    path = getattr(args, "out_dir", None) or config.get("output_dir")
+def archive_root(config):
+    path = config.get("output_dir")
     if not path:
-        print(f"output_dir is not set in {CONFIG_PATH}. Run: fetch.py config --set-output-dir PATH")
+        print(f"output_dir is not set in {CONFIG_PATH}. Run: summary.py config --set-output-dir PATH")
         sys.exit(4)
     root = Path(path).expanduser()
     root.mkdir(parents=True, exist_ok=True)
@@ -397,24 +397,6 @@ def transcript_markdown(info, language, kind, data):
     # "—" marks a change of speaker (">>" in the captions; ">" would be a Markdown quote).
     lines += [f"[{hms(start)}] {'— ' if turn else ''}{text}\n" for start, text, turn in transcript_paragraphs(data)]
     return "\n".join(lines)
-
-
-def rebuild_markdown(folder):
-    """Regenerate transcript.<lang>.md from the stored raw json3; returns True when the file changed."""
-    info = read_json(folder / "info.json", {}) or {}
-    transcript = (info.get("fetch") or {}).get("transcript")
-    if not transcript:
-        return False
-    raw = folder / f"transcript.{transcript['language']}.json3"
-    if not raw.exists():
-        return False
-    markdown = transcript_markdown(info, transcript["language"], transcript["kind"],
-                                   json.loads(raw.read_text(encoding="utf-8")))
-    target = folder / f"transcript.{transcript['language']}.md"
-    if target.exists() and target.read_text(encoding="utf-8") == markdown:
-        return False
-    target.write_text(markdown, encoding="utf-8")
-    return True
 
 
 # ---------- one video ----------
@@ -666,21 +648,6 @@ def cleanup_tmp(root):
 
 # ---------- commands ----------
 
-def cmd_config(args):
-    stored = read_json(CONFIG_PATH, {}) or {}
-    if args.set_output_dir:
-        path = Path(args.set_output_dir).expanduser().resolve()
-        path.mkdir(parents=True, exist_ok=True)
-        # Keep other skills' sections; write the fetch defaults so they are visible and editable.
-        stored = {"output_dir": path.as_posix(), **{k: v for k, v in stored.items() if k != "output_dir"}}
-        stored["fetch"] = {**DEFAULT_FETCH_CONFIG, **(stored.get("fetch") or {})}
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        write_json(CONFIG_PATH, stored)
-    print(f"Config: {CONFIG_PATH}{'' if CONFIG_PATH.exists() else ' (does not exist, defaults apply)'}")
-    print(json.dumps(load_config(), ensure_ascii=False, indent=2))
-    return 0
-
-
 def describe_target(meta):
     if meta["kind"] == "channel":
         handle = f" {meta['handle']}" if meta.get("handle") else ""
@@ -854,7 +821,7 @@ def print_overview(plan, path):
 
 
 def overview_data(plan, path):
-    """The overview of print_overview as data, for the viewer of yt-summary."""
+    """The overview of print_overview as data, for the viewer."""
     meta, options = plan["meta"], plan["options"]
     entries = [Entry(**e) for e in plan["entries"]]
     queue = set(plan["queue"])
@@ -915,7 +882,7 @@ def views_text(views):
 
 def cmd_survey(args):
     config = load_config()
-    root = archive_root(args, config)
+    root = archive_root(config)
     plan, path = build_plan(args, root, config)
     if args.json:
         print(json.dumps(overview_data(plan, path), ensure_ascii=False))
@@ -927,7 +894,7 @@ def cmd_survey(args):
 def cmd_search(args):
     """Videos on YouTube matching the words, newest information only from the search page (no download)."""
     config = load_config()
-    root = archive_root(args, config)
+    root = archive_root(config)
     registry = load_registry(root)
     limit = max(1, min(args.limit, 30))
     with make_ydl(flat=True) as ydl:
@@ -955,7 +922,7 @@ def cmd_download(args):
             raise Skip(f"plan {path} does not exist or is corrupt")
         root = Path(plan["root"])
     elif args.url:
-        root = archive_root(args, config)
+        root = archive_root(config)
         plan, path = build_plan(args, root, config)
     else:
         raise Skip("give --plan or a URL")
@@ -1094,7 +1061,7 @@ def print_summary(root, results):
 
 def cmd_changes(args):
     config = load_config()
-    root = archive_root(args, config)
+    root = archive_root(config)
     path = root / "pending-changes.json"
     changes = read_json(path, {}) or {}
     if not changes:
@@ -1120,6 +1087,9 @@ def cmd_changes(args):
         channel_folder = root / "channels" / change["channel_id"]
         final, pending = channel_folder / video_id, channel_folder / f"{video_id}.pending"
         if video_id in apply_ids and pending.exists():
+            for file in final.iterdir():  # the summaries, sentences and marks stay with the video
+                if file.name not in DOWNLOADED_FILES and not file.name.startswith("transcript."):
+                    file.rename(pending / file.name)
             remove_tree(final)
             pending.rename(final)
             info = read_json(final / "info.json", {}) or {}
@@ -1133,28 +1103,10 @@ def cmd_changes(args):
     return 0
 
 
-def cmd_reindex(args):
-    root = archive_root(args, load_config())
-    rows = reindex(root)
-    print(f"Indexes rebuilt: {len(rows)} videos in {root}")
-    return 0
-
-
-def cmd_rebuild_md(args):
-    root = archive_root(args, load_config())
-    folders = [p.parent for p in sorted(root.glob("channels/*/*/info.json")) if "." not in p.parent.name]
-    changed = sum(1 for folder in folders if rebuild_markdown(folder))
-    print(f"Transcript .md files regenerated from .json3: {changed} of {len(folders)} videos changed in {root}")
-    return 0
-
-
 def main():
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-
-    config = commands.add_parser("config")
-    config.add_argument("--set-output-dir")
 
     for name in ("survey", "download"):
         command = commands.add_parser(name)
@@ -1163,7 +1115,6 @@ def main():
         command.add_argument("--types", help="comma separated: " + ",".join(TYPES))
         command.add_argument("--since", help="YYYY-MM-DD, only videos published on or after")
         command.add_argument("--refresh", action="store_true", help="re-check videos already in the archive")
-        command.add_argument("--out-dir")
         if name == "survey":
             command.add_argument("--json", action="store_true", help="print the overview as JSON")
         if name == "download":
@@ -1174,21 +1125,16 @@ def main():
     search = commands.add_parser("search")
     search.add_argument("query")
     search.add_argument("--limit", type=int, default=12)
-    search.add_argument("--out-dir")
 
     changes = commands.add_parser("changes")
     changes.add_argument("--apply")
     changes.add_argument("--apply-all", action="store_true")
     changes.add_argument("--discard")
     changes.add_argument("--discard-all", action="store_true")
-    changes.add_argument("--out-dir")
-
-    for name in ("reindex", "rebuild-md"):
-        commands.add_parser(name).add_argument("--out-dir")
 
     args = parser.parse_args()
-    handler = {"config": cmd_config, "survey": cmd_survey, "download": cmd_download, "search": cmd_search,
-               "changes": cmd_changes, "reindex": cmd_reindex, "rebuild-md": cmd_rebuild_md}[args.command]
+    handler = {"survey": cmd_survey, "download": cmd_download, "search": cmd_search,
+               "changes": cmd_changes}[args.command]
     try:
         return handler(args)
     except Skip as e:

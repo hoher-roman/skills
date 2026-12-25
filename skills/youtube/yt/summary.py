@@ -1,12 +1,15 @@
-"""Helpers for yt-summary: find moments in a transcript, check a summary and serve the archive viewer.
+"""Helpers for yt: find moments in a transcript, check a summary and serve the archive viewer.
 
 Usage:
-  python summary.py config [--set-language <code>] [--set-model <model>] [--set-parallel <n>] [--set-port <port>]
-      prints the summary section of the config; the options change it
+  python summary.py config [--set-output-dir <path>] [--set-language <code>] [--set-model <model>]
+                           [--set-parallel <n>] [--set-port <port>]
+      prints the archive folder and the summary section of the config; the options change them
   python summary.py find "<words>"
       videos, channels and playlists of the archive whose names contain all the words
   python summary.py plan <channel or playlist: link, ID, @handle or name> [--refresh]
-      overview of the videos to summarize, saved as a plan (--refresh: also videos that have a summary)
+                         [--types video,short,stream,podcast] [--since YYYY-MM-DD] [--sample-of <download plan>]
+      overview of the archived videos to summarize, saved as a plan (--refresh: also videos that have a summary;
+      --sample-of: the sample is the one downloaded with fetch.py download --sample)
   python summary.py status <plan> [--sample]
       which videos of the plan are summarized and which remain
   python summary.py info <video_id>
@@ -28,6 +31,8 @@ Usage:
   python summary.py serve
       runs the viewer server in the foreground (start uses this)
 
+Videos are downloaded from YouTube by fetch.py next to this script (it needs yt-dlp, this script does not).
+
 The viewer (viewer.html) lives next to this script; the archive holds only data:
 summary.<lang>.json per video and summary-labels.<lang>.json (viewer labels in the summary language) in its root.
 
@@ -46,7 +51,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-CONFIG_PATH = Path.home() / ".yt-skills" / "config.json"
+from fetch import CONFIG_PATH, DEFAULT_FETCH_CONFIG
+
 SERVER_LOG = Path.home() / ".yt-skills" / "viewer-server.log"
 DEFAULT_SUMMARY_CONFIG = {"language": "en", "model": "inherit", "parallel": 3, "port": 8765}
 SCRIPT = Path(__file__).resolve()
@@ -105,14 +111,14 @@ LABELS = {
     "settings_summary": "Summaries",
     "settings_language": "Summary language",
     "settings_language_note": "ISO code such as en, de or sk. The pages show summaries in this language; "
-                              "/yt-summary translates the page labels for a new language.",
+                              "/yt translates the page labels for a new language.",
     "settings_model": "Model for summaries",
     "settings_model_inherit": "Claude Code default",
     "settings_parallel": "Summaries at once",
     "settings_server": "Server",
     "settings_port": "Port",
     "settings_port_note": "After saving, the server moves to the new port and this page follows it.",
-    "settings_archive": "Archive (shared with yt-fetch)",
+    "settings_archive": "Archive",
     "settings_output_dir": "Archive folder",
     "settings_output_dir_note": "An existing folder. Nothing is moved; the pages then show the archive in that folder.",
     "settings_fallback": "Caption languages when the video language is unknown",
@@ -352,7 +358,6 @@ def save_config(stored):
     os.replace(temp, CONFIG_PATH)
 
 
-DEFAULT_FETCH_CONFIG = {"caption_fallback_languages": ["en"], "explorer_names": True}  # as in yt-fetch
 LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(-[a-z0-9]{2,8})*")
 MODELS = ("inherit", "opus", "sonnet", "haiku")
 MODEL_NAME = re.compile(r"[\w.\-\[\]]{1,60}")
@@ -483,7 +488,7 @@ def apply_settings(body):
 
 def archive_root(config):
     if not config.get("output_dir"):
-        print(f"output_dir is not set in {CONFIG_PATH}. Run yt-fetch first.")
+        print(f"output_dir is not set in {CONFIG_PATH}. Run: summary.py config --set-output-dir PATH")
         sys.exit(4)
     return Path(config["output_dir"]).expanduser()
 
@@ -891,7 +896,7 @@ def summary_problems(summary, duration, sentence_count=None):
 # ---------- viewer server ----------
 
 def list_videos(root, language):
-    """Every video of the archive (from yt-fetch's index.csv), with whether it has a summary."""
+    """Every video of the archive (from fetch.py's index.csv), with whether it has a summary."""
     try:
         with (root / "index.csv").open(encoding="utf-8", newline="") as f:
             rows = list(csv.DictReader(f))
@@ -985,7 +990,7 @@ def resolve_list(root, target):
     if found:
         raise Fail("several channels or playlists match: "
                    + "; ".join(f"{kind} {title} ({id_})" for kind, id_, title, _ in found))
-    raise Fail(f"no channel or playlist of the archive matches {target!r}; download it with yt-fetch first")
+    raise Fail(f"no channel or playlist of the archive matches {target!r}")
 
 
 def list_page(port, kind, list_id):
@@ -1264,21 +1269,18 @@ class Jobs:
 
 
 JOBS = Jobs()
-# ---------- adding videos from the viewer: it runs the yt-fetch skill's script ----------
+# ---------- adding videos from the viewer: it runs fetch.py ----------
 FETCH_TIMEOUT = 5 * 60  # a search or an overview; downloads have no limit
+NO_FETCH = "yt-dlp is not installed for this skill"
 FETCH_TYPES = ("video", "short", "stream", "podcast")
 PLAN_NAME = re.compile(r"plan-\d{8}-\d{6}\.json")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def fetch_command():
-    """[python, fetch.py] of the installed yt-fetch skill (with its own Python), or None."""
-    for folder in (Path.home() / ".claude" / "skills" / "yt-fetch", SCRIPT.parent.parent / "yt-fetch"):
-        script = folder / "fetch.py"
-        python = folder / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        if script.exists() and python.exists():
-            return [str(python), str(script)]
-    return None
+    """[python, fetch.py] with the Python of .venv, which has yt-dlp; None before the skill created it."""
+    python = SCRIPT.with_name(".venv") / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    return [str(python), str(SCRIPT.with_name("fetch.py"))] if python.exists() else None
 
 
 def fetch_process(args, **options):
@@ -1295,7 +1297,7 @@ def last_line(text, fallback):
 def run_fetch(args):
     """A fetch.py command that prints JSON (search, survey --json): (data, None) or (None, what went wrong)."""
     if not fetch_command():
-        return None, "yt-fetch is not installed"
+        return None, NO_FETCH
     process = fetch_process(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         out, err = process.communicate(timeout=FETCH_TIMEOUT)
@@ -1319,7 +1321,7 @@ def archived_ids(root):
 
 
 class Downloads:
-    """Videos added in the viewer: downloads by yt-fetch, one at a time (YouTube limits fast requests)."""
+    """Videos added in the viewer: downloads by fetch.py, one at a time (YouTube limits fast requests)."""
 
     def __init__(self):
         import queue
@@ -1410,7 +1412,7 @@ DOWNLOADS = Downloads()
 def add_request(path, body):
     """The POST requests of the add dialog: (data, status)."""
     if not fetch_command():
-        return {"error": "yt-fetch is not installed"}, 409
+        return {"error": NO_FETCH}, 409
     text = lambda key, limit: body.get(key) if isinstance(body.get(key), str) and 0 < len(body[key].strip()) <= limit else None
     if path == "/api/add/search":
         query = text("query", 200)
@@ -1523,7 +1525,7 @@ def make_handler(port):
                     page = VIEWER.read_text(encoding="utf-8").replace("{{TOKEN}}", TOKEN)
                     return self.send_body(page.encode("utf-8"), "text/html; charset=utf-8")
                 if path == "/api/health":
-                    return self.send_json({"app": "yt-summary", "pid": os.getpid(), "root": str(root),
+                    return self.send_json({"app": "yt", "pid": os.getpid(), "root": str(root),
                                            "script": SCRIPT_STAMP, "busy": JOBS.busy() + DOWNLOADS.busy()})
                 if path == "/api/config":
                     shown, labels = page_labels(root, config)
@@ -1581,7 +1583,7 @@ def server_status(port):
             data = json.load(response)
     except (OSError, ValueError):
         return None
-    return data if data.get("app") == "yt-summary" else None
+    return data if data.get("app") == "yt" else None
 
 
 def stop_server(status):
@@ -1614,8 +1616,14 @@ def spawn_server():
 # ---------- commands ----------
 
 def cmd_config(args):
-    """Show or change this skill's section of the shared config; other sections stay as they are."""
+    """Show or change the archive folder and the summary section of the config; the rest stays as it is."""
     stored = read_json(CONFIG_PATH, {}) or {}
+    if args.set_output_dir:
+        path = Path(args.set_output_dir).expanduser().resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        # Write the defaults of the downloads too, so they are visible and editable.
+        stored = {**stored, "output_dir": path.as_posix(), "fetch": {**DEFAULT_FETCH_CONFIG, **(stored.get("fetch") or {})}}
+        save_config(stored)
     section = stored.setdefault("summary", {})
     changes = {"language": args.set_language and args.set_language.strip().lower(),
                "model": args.set_model and args.set_model.strip().lower(),
@@ -1627,6 +1635,7 @@ def cmd_config(args):
     print(json.dumps({
         "config": str(CONFIG_PATH),
         "output_dir": stored.get("output_dir"),
+        "fetch": {**DEFAULT_FETCH_CONFIG, **(stored.get("fetch") or {})},
         "summary": {**DEFAULT_SUMMARY_CONFIG, **section},
         "language_set": "language" in section,
         "model_set": "model" in section,
@@ -1672,15 +1681,22 @@ def cmd_plan(args):
         order = next(p for p in list_playlists(root) if p["id"] == list_id)["videos"]
         chosen = [by_id[i] for i in order if i in by_id]
         missing = len(order) - len(chosen)
+    types = set(args.types.split(",")) if args.types else None
+    if types and not types <= set(FETCH_TYPES):
+        raise Fail(f"unknown type in {args.types}; allowed: {', '.join(FETCH_TYPES)}")
+    if args.since and not DATE.fullmatch(args.since):
+        raise Fail("--since must be YYYY-MM-DD")
+    chosen = [v for v in chosen if (not types or v["type"] in types) and (not args.since or v["upload_date"] >= args.since)]
     todo = [v for v in chosen if v["transcript"] and (args.refresh or not v["summary"])]
     summarized = sum(1 for v in chosen if v["transcript"] and v["summary"])
     no_transcript = sum(1 for v in chosen if not v["transcript"])
 
-    checked = f" · last checked with yt-fetch: {checked_at[:10]}" if checked_at else ""
+    checked = f" · last checked on YouTube: {checked_at[:10]}" if checked_at else ""
     print(f"Target: {kind} {title} ({list_id}){checked}")
-    print(f"Videos in the archive: {len(chosen)}")
-    if missing:
-        print(f"Not in the archive: {missing} videos of the playlist (yt-fetch downloads them)")
+    filters = [f"types: {args.types}" if args.types else "", f"since {args.since}" if args.since else ""]
+    print(f"Videos in the archive: {len(chosen)}" + "".join(f" · {f}" for f in filters if f))
+    if missing and not any(filters):
+        print(f"Not in the archive: {missing} videos of the playlist")
     if not todo:
         print("Nothing to summarize." + (f" {summarized} videos already have a summary." if summarized else ""))
         print(f"Page: {list_page(config['port'], kind, list_id)}")
@@ -1704,12 +1720,18 @@ def cmd_plan(args):
         print("Skipped: " + ", ".join(s for s in skipped if s))
 
     sample = []
-    if len(todo) > 3:
+    if args.sample_of:
+        downloaded = (read_json(args.sample_of, {}) or {}).get("sample") or []
+        sample = [v for v in todo if v["id"] in downloaded]
+        if not sample:
+            raise Fail(f"no video of the sample in {args.sample_of} can be summarized")
+    elif len(todo) > 3:
         def views(v):
             info = read_json(root / "channels" / v["channel_id"] / v["id"] / "info.json", {}) or {}
             return info.get("view_count") or 0
         sample = sorted(todo, key=views, reverse=True)[:3]
-        print("Sample (3 most viewed):")
+    if sample:
+        print(f"Sample ({len(sample)} most viewed):")
         for number, v in enumerate(sample, 1):
             print(f"  {number}. {v['title']} · {hms(v['duration'])}")
 
@@ -1907,6 +1929,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     config_parser = commands.add_parser("config")
+    config_parser.add_argument("--set-output-dir")
     config_parser.add_argument("--set-language")
     config_parser.add_argument("--set-model")
     config_parser.add_argument("--set-parallel", type=int)
@@ -1915,6 +1938,9 @@ def main():
     plan_parser = commands.add_parser("plan")
     plan_parser.add_argument("target")
     plan_parser.add_argument("--refresh", action="store_true")
+    plan_parser.add_argument("--types")
+    plan_parser.add_argument("--since")
+    plan_parser.add_argument("--sample-of")
     status_parser = commands.add_parser("status")
     status_parser.add_argument("plan")
     status_parser.add_argument("--sample", action="store_true")
